@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Offcut 🪚 1D stock cutting optimiser</title>
+<meta name="description" content="Offcut is a free 1D stock cutting optimiser for timber, pipe and bar. Enter the pieces you need and the stock lengths you can buy; it finds the cheapest, least-waste or fewest-board cutting plan and proves it optimal, all in your browser.">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.1.1/css/pico.pumpkin.min.css">
+<style>
+  textarea { font-family: var(--pico-font-family-monospace); font-size: .9rem; min-height: 7rem; }
+  .bar { display: flex; height: 2.25rem; border: 1px solid var(--pico-muted-border-color); border-radius: var(--pico-border-radius); overflow: hidden; margin-bottom: .25rem; }
+  .bar > div { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: .8rem; line-height: 2.25rem; text-align: center; }
+  .cut { background: var(--pico-primary-background); color: var(--pico-primary-inverse); }
+  .cut + .cut { border-left: 2px solid var(--pico-background-color); }
+  .off { flex: 1 1 auto; color: var(--pico-muted-color); background: repeating-linear-gradient(45deg, transparent 0 6px, var(--pico-muted-border-color) 6px 8px); }
+  .board { margin-bottom: 1.25rem; }
+  .board header { display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap; margin-bottom: .35rem; }
+  td.n, th.n { text-align: right; white-space: nowrap; }
+  .err { color: var(--pico-del-color); }
+  .bar-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; margin: 1rem 0; }
+  .bar-row button { width: auto; margin: 0; }
+  .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; flex-wrap: wrap; margin-bottom: var(--pico-spacing); }
+  .top hgroup { flex: 1 1 16rem; margin: 0; }
+  .actions { display: flex; gap: .5rem; flex-wrap: wrap; }
+  .actions button { width: auto; margin: 0; padding: .45rem .9rem; font-size: .9rem; }
+  #out { transition: opacity .2s; }
+  #out.stale { opacity: .45; }
+  @media (prefers-reduced-motion: reduce) { #out { transition: none; } }
+</style>
+<!-- GoatCounter: replace MYCODE with your GoatCounter site code -->
+<script data-goatcounter="https://MYCODE.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+</head>
+<body>
+<main class="container">
+  <div class="top">
+    <hgroup>
+      <h1>Offcut 🪚</h1>
+      <p>A 1D stock cutting optimiser: cut a list of pieces from stock lengths at the lowest cost, least timber, or fewest boards.</p>
+    </hgroup>
+    <div class="actions">
+      <button id="link" type="button" class="secondary outline">Share this cutting pattern</button>
+      <button id="example" type="button" class="secondary outline">Load example</button>
+    </div>
+  </div>
+
+  <form id="f">
+    <div class="grid">
+      <label>Pieces to cut
+        <textarea id="pieces" spellcheck="false">1800, 4, bed side
+1164, 4, bed end
+1500, 3, bench slat
+400, 4, bench leg</textarea>
+        <small>One per line: <code>length mm, quantity, label</code> (label optional)</small>
+      </label>
+      <label>Stock available
+        <textarea id="stock" spellcheck="false">2400, 12.00
+3600, 18.00
+4800, 26.00</textarea>
+        <small>One per line: <code>length mm, price, quantity</code> (blank quantity = unlimited)</small>
+      </label>
+    </div>
+    <div class="grid">
+      <label>Saw kerf (mm)<input id="kerf" type="number" min="0" step="0.1" value="3"></label>
+      <label>End trim per board (mm)<input id="trim" type="number" min="0" step="1" value="0"></label>
+      <label>Optimise for
+        <select id="objective">
+          <option value="cost">Lowest cost</option>
+          <option value="length">Least timber</option>
+          <option value="boards">Fewest boards</option>
+        </select>
+      </label>
+    </div>
+    <small id="sample">Example: a raised garden bed and bench in 90×45 pine, with made-up prices.</small>
+    <div class="bar-row">
+      <small id="status" aria-busy="true">Loading solver…</small>
+    </div>
+  </form>
+
+  <p id="linkmsg" class="err" hidden></p>
+  <p id="msg" class="err" hidden></p>
+  <section id="out" hidden></section>
+
+  <footer>
+    <hr>
+    <small>
+      How it works: Gilmore–Gomory column generation finds the best cutting patterns, then an integer program picks how many of each to cut, and a lower-bound check proves the result optimal.
+      Method: P. C. Gilmore &amp; R. E. Gomory, <a href="https://doi.org/10.1287/opre.9.6.849">“A Linear Programming Approach to the Cutting-Stock Problem”</a>, <i>Operations Research</i> 9(6), 1961.
+      Solver: <a href="https://highs.dev">HiGHS</a> running in your browser via <a href="https://github.com/lovasoa/highs-js">highs-js</a>.    </small>
+  </footer>
+</main>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const mm = v => (Math.round(v * 10) / 10).toLocaleString();
+const money = v => '$' + v.toFixed(2);
+const FIELDS = ['pieces', 'stock', 'kerf', 'trim', 'objective'];
+const KEY = 'cutting-stock-v2';
+
+// the example lives in the HTML so it shows even before this script runs
+const DEFAULTS = Object.fromEntries(FIELDS.map(k => [k, $(k).value]));
+
+// ---- load inputs (remembered per browser) ----
+let saved = null;
+try { saved = JSON.parse(localStorage.getItem(KEY)); } catch {}
+for (const k of FIELDS) $(k).value = (saved && saved[k] != null) ? saved[k] : DEFAULTS[k];
+if (saved) $('sample').hidden = true;
+const remember = () => { try { localStorage.setItem(KEY, JSON.stringify(Object.fromEntries(FIELDS.map(k => [k, $(k).value])))); } catch {} };
+
+// ---- parsing ----
+function splitLine(line) {
+  const parts = line.includes(',') || line.includes('\t') || line.includes(';')
+    ? line.split(/[,\t;]/) : line.trim().split(/\s+/);
+  return parts.map(p => p.trim());
+}
+const num = s => { const v = parseFloat(String(s).replace(/[$,\s]/g, '')); return Number.isFinite(v) ? v : NaN; };
+
+function parse(text, kind) {
+  const rows = [], errors = [];
+  text.split('\n').forEach((raw, n) => {
+    const line = raw.replace(/#.*/, '').trim();
+    if (!line) return;
+    const p = splitLine(line);
+    const length = num(p[0]);
+    if (!(length > 0)) { errors.push(`${kind} line ${n + 1}: "${raw.trim()}" needs a length`); return; }
+    if (kind === 'Pieces') {
+      const qty = p[1] === undefined || p[1] === '' ? 1 : num(p[1]);
+      if (!(qty >= 1) || !Number.isInteger(qty)) { errors.push(`Pieces line ${n + 1}: quantity must be a whole number`); return; }
+      rows.push({ length, qty, label: p.slice(2).join(' ').trim() });
+    } else {
+      const price = p[1] === undefined || p[1] === '' ? null : num(p[1]);
+      const qty = p[2] === undefined || p[2] === '' ? null : num(p[2]);
+      if (price !== null && !(price >= 0)) { errors.push(`Stock line ${n + 1}: price is not a number`); return; }
+      if (qty !== null && !(qty >= 0 && Number.isInteger(qty))) { errors.push(`Stock line ${n + 1}: quantity must be a whole number`); return; }
+      rows.push({ length, price, qty });
+    }
+  });
+  return { rows, errors };
+}
+
+// ---- rendering ----
+function render(r, kerf) {
+  const t = r.totals, hasCost = t.cost != null;
+  const objName = { cost: 'cost', length: 'timber', boards: 'board count' }[r.objective];
+  const fmtObj = v => r.objective === 'cost' ? money(v) : r.objective === 'length' ? `${mm(v)} mm` : `${v} boards`;
+  const status = r.proven
+    ? `<ins>Proven optimal</ins> for ${objName}.`
+    : `Best found is ${fmtObj(r.intObj)}; nothing can beat ${fmtObj(r.bound)}.`;
+
+  // shopping list
+  const buy = new Map();
+  for (const b of r.boards) buy.set(b.stock.idx, (buy.get(b.stock.idx) || 0) + 1);
+  const buyList = [...buy].map(([idx, n]) => ({ s: r.boards.find(b => b.stock.idx === idx).stock, n }))
+    .sort((a, b) => a.s.length - b.s.length);
+  const buyRows = buyList.map(({ s, n }) =>
+    `<tr><td class="n">${mm(s.length)} mm</td><td class="n">${n}</td>${hasCost ? `<td class="n">${money(s.price)}</td><td class="n">${money(s.price * n)}</td>` : ''}</tr>`).join('');
+  const buyText = [
+    'Shopping list',
+    ...buyList.map(({ s, n }) => `${n} x ${s.length} mm` + (hasCost ? ` @ ${money(s.price)} = ${money(s.price * n)}` : '')),
+    `Total: ${t.boards} boards, ${mm(t.timber / 1000)} m` + (hasCost ? `, ${money(t.cost)}` : ''),
+  ].join('\n');
+
+  // group identical boards
+  const groups = new Map();
+  for (const b of r.boards) {
+    const key = b.stock.idx + '|' + b.cuts.map(c => c.length).join(',');
+    if (!groups.has(key)) groups.set(key, { b, n: 0, labels: [] });
+    const g = groups.get(key); g.n++; g.labels.push(b.cuts.map(c => c.label));
+  }
+  const sorted = [...groups.values()].sort((a, b) => b.b.stock.length - a.b.stock.length || b.n - a.n);
+  // every bar shares one scale: the longest board used spans the full width
+  const maxL = Math.max(...r.boards.map(b => b.stock.length));
+  const diagrams = sorted.map(({ b, n, labels }) => {
+    const L = b.stock.length;
+    const off = b.offcut > 0.05 ? `<div class="off" title="offcut ${mm(b.offcut)} mm">${b.offcut / L > 0.07 ? mm(b.offcut) : ''}</div>` : '<div class="off"></div>';
+    // draw every physical board, each with the labels of the pieces it actually carries
+    const bars = labels.map(copy => {
+      const segs = b.cuts.map((c, i) => {
+        const text = mm(c.length) + (copy[i] ? ` · ${copy[i]}` : '');
+        return `<div class="cut" style="flex:0 0 ${(100 * c.length / L).toFixed(3)}%" title="${esc(text)}">${esc(text)}</div>`;
+      }).join('');
+      return `<div class="bar" style="width:${(100 * L / maxL).toFixed(3)}%">${segs}${off}</div>`;
+    }).join('');
+    return `<div class="board"><header><strong>${n} × ${mm(L)} mm</strong><small>${b.cuts.length} cuts · offcut ${mm(b.offcut)} mm each</small></header>${bars}</div>`;
+  }).join('');
+
+  $('out').innerHTML = `
+    <article>
+      <header>${status}</header>
+      <div class="grid">
+        ${hasCost ? `<div><small>Cost</small><h3>${money(t.cost)}</h3></div>` : ''}
+        <div><small>Boards</small><h3>${t.boards}</h3></div>
+        <div><small>Timber bought</small><h3>${mm(t.timber / 1000)} m</h3></div>
+        <div><small>Waste (incl. kerf)</small><h3>${(100 * t.waste / t.timber).toFixed(1)}%</h3></div>
+      </div>
+      <footer><small>${r.patterns} patterns via ${esc(r.method)} · ${r.ms.toFixed(0)} ms in your browser</small></footer>
+    </article>
+    <h2>Cutting plan</h2>
+    ${diagrams}
+    <button id="copy" class="secondary outline">Copy cutting plan as text</button>
+    <h2>Buy</h2>
+    <table class="striped"><thead><tr><th class="n">Length</th><th class="n">Qty</th>${hasCost ? '<th class="n">Each</th><th class="n">Subtotal</th>' : ''}</tr></thead><tbody>${buyRows}</tbody></table>
+    <button id="copybuy" class="secondary outline">Copy shopping list as text</button>`;
+  $('out').hidden = false;
+
+  const text = [
+    `Cutting plan (kerf ${kerf} mm) — ${t.boards} boards${hasCost ? `, ${money(t.cost)}` : ''}`,
+    ...sorted.map(({ b, n }) => `${n} x ${b.stock.length}: ${b.cuts.map(c => c.length + (c.label ? ` (${c.label})` : '')).join(' + ')}  | offcut ${mm(b.offcut)}`),
+  ].join('\n');
+  const copyButton = (id, value) => {
+    $(id).onclick = async () => {
+      try { await navigator.clipboard.writeText(value); $(id).textContent = 'Copied'; }
+      catch { $(id).textContent = 'Copy blocked by the browser'; }
+    };
+  };
+  copyButton('copy', text);
+  copyButton('copybuy', buyText);
+}
+
+// ---- shareable links ----
+// ?pieces=1800x4:bed side,1164x4:bed end&stock=2400@12,3600@18x5&kerf=3&trim=0&opt=cost
+//   pieces: length[xQty][:label]   stock: length[@price][xQty]   opt: cost | timber | boards
+// Items are comma-separated; commas inside a label are percent-encoded (%2C).
+const OPT_IN = { cost: 'cost', timber: 'length', length: 'length', boards: 'boards' };
+const OPT_OUT = { cost: 'cost', length: 'timber', boards: 'boards' };
+const dec = s => { try { return decodeURIComponent(s.replace(/\+/g, ' ')); } catch { return s; } };
+
+function readLink() {
+  const raw = {};
+  for (const part of location.search.slice(1).split('&')) {
+    if (!part) continue;
+    const i = part.indexOf('=');
+    raw[dec(i < 0 ? part : part.slice(0, i)).toLowerCase()] = i < 0 ? '' : part.slice(i + 1);
+  }
+  if (!['pieces', 'stock', 'kerf', 'trim', 'opt'].some(k => k in raw)) return null;
+  const v = { ...DEFAULTS }, errors = [];
+  const items = s => s.split(',').map(dec).map(x => x.trim()).filter(Boolean); // split before decoding
+  if ('pieces' in raw) v.pieces = items(raw.pieces).map(it => {
+    const m = it.match(/^(\d+(?:\.\d+)?)(?:\s*[x×*]\s*(\d+))?(?:\s*:\s*(.*))?$/i);
+    if (!m) { errors.push(`Link: couldn't read piece "${it}" (expected length, length x qty or length x qty:label)`); return null; }
+    return `${m[1]}, ${m[2] ?? 1}` + (m[3] ? `, ${m[3].replace(/\s*,\s*/g, ' ')}` : '');
+  }).filter(Boolean).join('\n');
+  if ('stock' in raw) v.stock = items(raw.stock).map(it => {
+    const m = it.match(/^(\d+(?:\.\d+)?)(?:\s*@\s*\$?(\d+(?:\.\d+)?))?(?:\s*[x×*]\s*(\d+))?$/i);
+    if (!m) { errors.push(`Link: couldn't read stock "${it}" (expected length, length@price or length@price x qty)`); return null; }
+    return m[3] ? `${m[1]}, ${m[2] ?? ''}, ${m[3]}` : m[2] ? `${m[1]}, ${m[2]}` : m[1];
+  }).filter(Boolean).join('\n');
+  if ('kerf' in raw) v.kerf = dec(raw.kerf);
+  if ('trim' in raw) v.trim = dec(raw.trim);
+  if ('opt' in raw) {
+    const o = OPT_IN[dec(raw.opt).toLowerCase()];
+    if (o) v.objective = o; else errors.push(`Link: unknown opt "${dec(raw.opt)}" (use cost, timber or boards)`);
+  }
+  return { v, errors };
+}
+
+function linkFor(P, S, kerf, trim, objective) {
+  const enc = s => encodeURIComponent(s).replace(/%20/g, '+');
+  const pieces = P.rows.map(r => `${r.length}x${r.qty}` + (r.label ? ':' + enc(r.label) : '')).join(',');
+  const stock = S.rows.map(r => `${r.length}` + (r.price != null ? '@' + r.price : '') + (r.qty != null ? 'x' + r.qty : '')).join(',');
+  return `?pieces=${pieces}&stock=${stock}&kerf=${kerf}&trim=${trim}&opt=${OPT_OUT[objective]}`;
+}
+
+// a link takes precedence over what this browser remembered
+const fromLink = readLink();
+if (fromLink) {
+  for (const k of FIELDS) $(k).value = fromLink.v[k];
+  $('sample').hidden = true;
+  if (fromLink.errors.length) { $('linkmsg').innerHTML = fromLink.errors.map(esc).join('<br>'); $('linkmsg').hidden = false; }
+}
+
+// ---- live solving in a worker ----
+// Re-solve WAIT ms after the last edit. Only the newest request matters: if the worker is
+// still busy with an older one, it is restarted so a slow solve never holds up a fresh one.
+const WAIT = 400;
+let worker = null, solverReady = false, running = null, seq = 0, timer = null;
+
+const setStatus = (text, busy) => {
+  $('status').textContent = text;
+  busy ? $('status').setAttribute('aria-busy', 'true') : $('status').removeAttribute('aria-busy');
+};
+const showError = text => {
+  $('msg').textContent = text; $('msg').hidden = false;
+  $('out').hidden = true; $('out').classList.remove('stale');
+};
+
+function startWorker() {
+  worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+  worker.onmessage = ({ data: m }) => {
+    if (m.type === 'ready') { solverReady = true; return; }
+    if (m.type === 'fatal') { running = null; setStatus('Solver failed to load', false); showError(m.error); return; }
+    if (!running || m.id !== running.id) return; // an answer to an outdated request
+    const { kerf } = running; running = null;
+    if (m.error) { showError(m.error); setStatus('No plan', false); return; }
+    $('msg').hidden = true;
+    render(m.r, kerf);
+    $('out').classList.remove('stale');
+    setStatus(`Up to date · solved in ${m.r.ms.toFixed(0)} ms`, false);
+  };
+  worker.onerror = e => { e.preventDefault(); running = null; setStatus('Solver failed to load', false); showError(e.message || 'The solver could not start.'); };
+}
+
+function solveNow() {
+  clearTimeout(timer);
+  const P = parse($('pieces').value, 'Pieces'), S = parse($('stock').value, 'Stock');
+  const errs = [...P.errors, ...S.errors];
+  if (errs.length) {
+    $('msg').innerHTML = errs.map(esc).join('<br>'); $('msg').hidden = false;
+    $('out').classList.add('stale'); setStatus('Waiting for valid input', false);
+    return;
+  }
+  const kerf = Math.max(0, num($('kerf').value) || 0), trim = Math.max(0, num($('trim').value) || 0);
+  // keep the address bar in step with the inputs, so the current URL always reproduces this plan
+  try { history.replaceState(null, '', linkFor(P, S, kerf, trim, $('objective').value) + location.hash); } catch {}
+  if (running) { worker.terminate(); startWorker(); } // drop the outdated solve
+  running = { id: ++seq, kerf };
+  worker.postMessage({ id: running.id, input: { pieces: P.rows, stock: S.rows, kerf, trim, objective: $('objective').value } });
+  setStatus(solverReady ? 'Solving…' : 'Loading solver…', true);
+}
+
+function changed() {
+  $('out').classList.add('stale');
+  setStatus('Updating…', true);
+  clearTimeout(timer);
+  timer = setTimeout(solveNow, WAIT);
+}
+
+$('f').addEventListener('input', () => { remember(); $('sample').hidden = true; $('linkmsg').hidden = true; changed(); });
+$('link').addEventListener('click', async () => {
+  solveNow(); // flush any pending edit into the URL first
+  try { await navigator.clipboard.writeText(location.href); $('link').textContent = 'Link copied'; }
+  catch { $('link').textContent = 'Copy blocked: use the address bar'; }
+  setTimeout(() => { $('link').textContent = 'Share this cutting pattern'; }, 2000);
+});
+$('f').addEventListener('submit', e => { e.preventDefault(); solveNow(); });
+$('example').addEventListener('click', () => {
+  for (const k of FIELDS) $(k).value = DEFAULTS[k];
+  remember(); $('sample').hidden = false;
+  solveNow();
+});
+
+startWorker();
+solveNow();
+</script>
+</body>
+</html>
