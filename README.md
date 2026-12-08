@@ -28,18 +28,6 @@ The address bar always holds the current problem, so any URL opens straight to i
 
 Lengths are in mm. Spaces in labels can be `+` or `%20`; a comma inside a label must be `%2C`. Any parameter you leave out takes its value from the built-in example. A link takes precedence over inputs remembered in the browser. Items that can't be read are skipped, with a message saying which ones.
 
-## Publishing on GitHub Pages
-
-1. Put `index.html`, `worker.js` and `solver.js` at the repo root or in `docs/`.
-2. Settings → Pages → Deploy from a branch → choose that branch and folder.
-3. Analytics: in `index.html`, replace `MYCODE` in the GoatCounter `<script>` tag with your GoatCounter site code.
-
-ES modules don't load from `file://`, so test locally with a server:
-
-```
-python3 -m http.server 8000   # then open http://localhost:8000
-```
-
 ## Method
 
 1. Identical piece lengths are merged, so the model scales with distinct lengths, not piece count.
