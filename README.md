@@ -2,6 +2,8 @@
 
 A 1D stock cutting optimiser for timber, pipe and bar. Enter the pieces you need and the stock lengths you can buy (with prices and optional quantity limits). Offcut finds the cheapest, least-timber or fewest-board cutting plan and proves it optimal. Everything runs in your browser.
 
+![Offcut.jpeg](Offcut.jpeg)
+
 - `index.html`: the interface (Pico.css pumpkin theme). Loads Pico from jsdelivr.
 - `worker.js`: runs the solver in a background thread. It loads HiGHS 1.16.0 (WebAssembly) from jsdelivr.
 - `solver.js`: the solver. It takes an initialised highs-js instance and has no other dependencies.
